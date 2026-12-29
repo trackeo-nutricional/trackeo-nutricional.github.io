@@ -352,32 +352,20 @@ function colRef(path,ord,lim){return{path,
   async add(d){const r=this.doc();await r.set(d);return r}}}
 const DBA={doc:docRef,collection:p=>colRef(p)};
 
-/* ---------- IA: Gemini con la clave de cada usuario ---------- */
+/* ---------- IA: Gemini a través de la función "gemini" de Supabase ---------- */
 const blobB64=b=>new Promise((res,rej)=>{const fr=new FileReader();fr.onload=()=>res(String(fr.result).split(',')[1]);fr.onerror=rej;fr.readAsDataURL(b)});
-async function pickModel(key){
-  const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',{headers:{'x-goog-api-key':key}});
-  if(r.status===400||r.status===401||r.status===403)throw {code:'bad_key'};
-  if(!r.ok)throw {code:'upstream_error'};
-  const j=await r.json(),ms=(j.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')).map(m=>m.name.replace('models/',''));
-  const ok=ms.filter(n=>/flash/.test(n)&&!/lite|image|tts|live|audio|thinking|exp|8b/.test(n));
-  const ver=n=>{const m=n.match(/(\d+(?:\.\d+)?)/);return m?parseFloat(m[1]):0};
-  const stable=ok.filter(n=>!/preview/.test(n)).sort((a,b)=>ver(b)-ver(a)||a.length-b.length);
-  const prev=ok.filter(n=>/preview/.test(n)).sort((a,b)=>ver(b)-ver(a));
-  return stable[0]||prev[0]||ms.find(n=>/flash/.test(n))||'gemini-2.5-flash';
-}
 async function gem(input,opts={}){
-  const key=LSK.get('trk_gemini_key');
-  if(!key)throw {code:'not_granted',message:'Falta tu clave de Gemini'};
-  const model=LSK.get('trk_gemini_model')||'gemini-2.5-flash';
   const contents=(typeof input==='string'?[{role:'user',content:input}]:input).map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:String(m.content)}]}));
   if(opts.images){const imgs=Array.from(opts.images instanceof Blob?[opts.images]:opts.images).slice(0,6);for(const b of imgs)contents[contents.length-1].parts.push({inline_data:{mime_type:b.type||'image/jpeg',data:await blobB64(b)}})}
   const body={contents,generationConfig:{temperature:.4,maxOutputTokens:8192}};
   if(opts.__json)body.generationConfig.responseMimeType='application/json';
-  let r;try{r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify(body),signal:opts.signal})}
+  const {data:sd}=await sb.auth.getSession();const tok=sd.session&&sd.session.access_token;
+  if(!tok)throw {code:'session_expired'};
+  let r;try{r=await fetch(CFG.supabaseUrl+'/functions/v1/hyper-action',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+tok,'apikey':CFG.supabaseKey},body:JSON.stringify(body),signal:opts.signal})}
   catch(e){throw {code:e&&e.name==='AbortError'?'cancelled':'upstream_error',message:String(e)}}
-  if(r.status===429)throw {code:'rate_limited',message:'Límite gratuito de Gemini alcanzado'};
-  if(r.status===401||r.status===403)throw {code:'not_granted',message:'Clave de Gemini inválida'};
-  if(r.status===404){LSK.set('trk_gemini_model',null);throw {code:'upstream_error',message:'Modelo no disponible'}}
+  if(r.status===429)throw {code:'rate_limited',message:'Se alcanzó el límite gratuito de IA por hoy'};
+  if(r.status===401||r.status===403)throw {code:'session_expired'};
+  if(r.status===404)throw {code:'unavailable',message:'La IA aún no está activada'};
   if(r.status===413)throw {code:'prompt_too_large'};
   if(!r.ok){let m='';try{m=(await r.json()).error.message}catch(_){}throw {code:/image/i.test(m)?'image_rejected':'upstream_error',message:m}}
   const j=await r.json(),c=j.candidates&&j.candidates[0];
@@ -423,32 +411,19 @@ function loginView(mode='in',msg=''){
     const {error}=await sb.auth.signInWithOAuth({provider:'google',options:{redirectTo:location.origin+location.pathname}});
     if(error){$a('#gIn').disabled=false;$a('#aErr').textContent=/not enabled|provider/i.test(error.message)?'El acceso con Google aún no está activado en Supabase.':error.message}};
 }
-function keyView(first){
-  const k=LSK.get('trk_gemini_key');
-  show(`<div class="logo"></div><h1 id="authT">${first?'Conecta tu IA gratis':'Ajustes'}</h1>
-  ${first?'':`<p class="note">Sesión: ${escA(session&&session.user.email)}</p>`}
-  <p class="note">La app usa Gemini de Google con <b>tu propia clave gratuita</b>. Así no le cuesta nada a nadie y tienes tu propio límite diario.</p>
-  <ol><li>Entra a <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a> con tu cuenta de Google.</li><li>Toca "Create API key" y cópiala.</li><li>Pégala aquí abajo. Queda guardada solo en este dispositivo.</li></ol>
-  <label>Clave de Gemini<input id="gK" type="password" autocomplete="off" placeholder="AIza…" value="${k?'••••••••••':''}"></label>
-  <div class="err" id="gErr"></div>
-  <button class="btn acc wide" id="gSave">${first?'Guardar y empezar':'Guardar clave'}</button>
-  ${first?'<button class="btn wide" id="gSkip">Ahora no (la app funciona sin IA)</button>':`<p class="note">Modelo: ${escA(LSK.get('trk_gemini_model')||'—')}</p><button class="btn wide" id="gClose">Volver a la app</button><button class="btn wide" id="gOut">Cerrar sesión</button>`}
-  <p class="note" style="margin-top:14px">Privacidad: con el plan gratuito, Google puede usar lo que envías para mejorar sus productos. Ten en cuenta que la app envía fotos de comidas, informes y, si los usas, fotos de tu cuerpo.</p>`);
-  $a('#gSave').onclick=async()=>{const v=$a('#gK').value.trim(),err=$a('#gErr');
-    if(!v||v.startsWith('•')){if(LSK.get('trk_gemini_key')){hide();return}err.textContent='Pega tu clave.';return}
-    err.textContent='Verificando…';
-    try{const m=await pickModel(v);LSK.set('trk_gemini_key',v);LSK.set('trk_gemini_model',m);err.textContent='';hide();if(first)location.reload()}
-    catch(e){err.textContent=e.code==='bad_key'?'La clave no es válida. Revisa que la copiaste completa.':'No pude verificarla ahora. Revisa tu conexión e intenta de nuevo.'}};
-  const sk=$a('#gSkip');if(sk)sk.onclick=()=>{LSK.set('trk_gemini_skip','1');hide();location.reload()};
-  const cl=$a('#gClose');if(cl)cl.onclick=hide;
-  const out=$a('#gOut');if(out)out.onclick=async()=>{await sb.auth.signOut();try{Object.keys(localStorage).filter(x=>x.startsWith('nt:')).forEach(x=>localStorage.removeItem(x))}catch(_){}location.reload()};
+function settingsView(){
+  show(`<div class="logo"></div><h1 id="authT">Ajustes</h1>
+  <p class="note">Sesión: ${escA(session&&session.user.email)}</p>
+  <button class="btn acc wide" id="gClose">Volver a la app</button>
+  <button class="btn wide" id="gOut">Cerrar sesión</button>`);
+  $a('#gClose').onclick=hide;
+  $a('#gOut').onclick=async()=>{await sb.auth.signOut();try{Object.keys(localStorage).filter(x=>x.startsWith('nt:')).forEach(x=>localStorage.removeItem(x))}catch(_){}location.reload()};
 }
 function afterLogin(){
   hide();
-  if(!LSK.get('trk_gemini_key')&&!LSK.get('trk_gemini_skip')){keyView(true);return}
   readyRes();
 }
-window.openSettings=()=>{if(session)keyView(false)};
+window.openSettings=()=>{if(session)settingsView()};
 (async()=>{
   if(!sb){show('<h1 id="authT">Falta configurar</h1><p class="note">Pon la URL y la clave pública de tu proyecto de Supabase en TRACKEO_CONFIG, dentro de index.html.</p>');readyRes();return}
   const q=new URLSearchParams(location.search+'&'+location.hash.slice(1));const oErr=q.get('error_description');
@@ -842,7 +817,7 @@ function normMeal(j){
   const K=tot('kcal');let lo=num(j.kcal_min),hi=num(j.kcal_max);if(!(lo>0&&hi>=lo&&lo<=K&&hi>=K)){lo=K*.75;hi=K*1.3}
   return {nombre:String(j.nombre||'Comida').slice(0,80),items,kcal:K,p:tot('p'),c:tot('c'),g:tot('g'),rango:[r0(lo),r0(hi)],conf:String(j.confianza||'').slice(0,10),nota:String(j.supuestos||j.nota||'').slice(0,300),pregunta:String(j.pregunta||'').slice(0,200)};
 }
-function errMsg(e){const c=e&&e.code,M={not_granted:'Falta tu clave de Gemini o no es válida. Agrégala en Ajustes (arriba a la derecha).',rate_limited:'Llegaste al límite gratuito de Gemini por ahora. Espera un minuto (o hasta mañana si es el límite diario) y vuelve a intentar.',notfood:'No reconocí comida en la foto. Prueba con otra o usa “Describir”.',timeout:'Tardó demasiado. Vuelve a intentar.',image_rejected:'Las imágenes no se pudieron enviar (son muchas, muy pesadas o de un formato no compatible). Prueba con menos páginas o con fotos.',images_unavailable:'En esta vista no se pueden enviar imágenes a la IA. Revisa tu clave de Gemini en Ajustes.',invalid_json:'La respuesta llegó incompleta. Vuelve a intentar; si se repite, prueba con menos páginas.',prompt_too_large:'Es demasiada información de una vez. Prueba con menos páginas.',session_expired:'Tu sesión expiró. Vuelve a iniciar sesión.',refused:'La IA no pudo procesar este contenido.',empty_completion:'La IA no devolvió respuesta. Vuelve a intentar.',sampling_disabled:'La IA no está disponible para tu cuenta en este momento.',upstream_error:'Hubo un problema de conexión con la IA. Vuelve a intentar en un momento.'};
+function errMsg(e){const c=e&&e.code,M={not_granted:'La IA no está disponible ahora. Intenta más tarde.',rate_limited:'La IA alcanzó su límite gratuito por ahora. Espera un minuto (o hasta mañana) y vuelve a intentar.',notfood:'No reconocí comida en la foto. Prueba con otra o usa “Describir”.',timeout:'Tardó demasiado. Vuelve a intentar.',image_rejected:'Las imágenes no se pudieron enviar (son muchas, muy pesadas o de un formato no compatible). Prueba con menos páginas o con fotos.',images_unavailable:'Ahora no se pueden enviar imágenes a la IA. Intenta más tarde.',invalid_json:'La respuesta llegó incompleta. Vuelve a intentar; si se repite, prueba con menos páginas.',prompt_too_large:'Es demasiada información de una vez. Prueba con menos páginas.',session_expired:'Tu sesión expiró. Vuelve a iniciar sesión.',unavailable:'La IA no está disponible ahora. Intenta más tarde.',refused:'La IA no pudo procesar este contenido.',empty_completion:'La IA no devolvió respuesta. Vuelve a intentar.',sampling_disabled:'La IA no está disponible para tu cuenta en este momento.',upstream_error:'Hubo un problema de conexión con la IA. Vuelve a intentar en un momento.'};
   return (M[c]||'No pude completarlo. Vuelve a intentar.')+(c&&!M[c]?' ('+c+')':'')}
 function loadImg(file){return new Promise((res,rej)=>{const u=URL.createObjectURL(file),im=new Image();im.onload=()=>res(im);im.onerror=()=>rej(new Error('img'));im.src=u})}
 function toCanvas(im,max){const s=Math.min(1,max/Math.max(im.naturalWidth,im.naturalHeight)),c=document.createElement('canvas');c.width=Math.max(1,Math.round(im.naturalWidth*s));c.height=Math.max(1,Math.round(im.naturalHeight*s));c.getContext('2d').drawImage(im,0,0,c.width,c.height);return c}
@@ -2101,7 +2076,7 @@ async function onDocFiles(files){
     }
     if(blobs.length){let mx=4;try{const l=await S.limits();if(l&&l.images&&l.images.maxCount)mx=l.images.maxCount}catch(_){}
       if(blobs.length>mx)toast(`Envío las primeras ${mx} páginas (es el máximo por análisis).`);blobs=blobs.slice(0,mx)}
-    if(blobs.length&&!IMG){st.classList.remove('pulse');st.textContent='En esta vista no puedo enviar imágenes a la IA. Sube el PDF original (con texto) o agrega tu clave de Gemini en Ajustes.';docBusy=false;return}
+    if(blobs.length&&!IMG){st.classList.remove('pulse');st.textContent='En esta vista no puedo enviar imágenes a la IA. Sube el PDF original (con texto).';docBusy=false;return}
     if(!blobs.length&&!texts.length)throw new Error('vacío');
     st.textContent='Leyendo tu informe… puede tomar unos segundos.';
     const ctx=`\n\nDatos de la persona: sexo ${profile.sexo==='F'?'femenino':'masculino'}, ${num(profile.edad)} años, ${num(profile.estatura)} cm, objetivo ${OBJ[profile.objetivo]||''}, juega futsal y entrena en gimnasio.`;
